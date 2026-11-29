@@ -77,7 +77,8 @@ namespace Bucket_Partitioned_MDS
         const double alpha;
         const int rho;
         const int topk;
-        // 0 = 2-opt only; 1 = + Or-opt/relocate/exchange/cross; 2 = + span 3-opt
+        // 0 = 2-opt only; 1 = + Or-opt/relocate/exchange/cross; 2 = + span 3-opt;
+        // 3 = + adjacent-bucket inter-route LS after assembly
         const int ls;
 
         void get_bucket(

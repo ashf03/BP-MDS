@@ -468,13 +468,15 @@ namespace Bucket_Partitioned_MDS
     {
         // Cheap span-limited 3-opt. Caps route length + span so ls=2 stays
         // near ls=1 wall time (full-route O(n·span²)·cost blew Toscana).
+        // ls>=2 uses a slightly wider window for FILO2x gap hunts.
         const int n = static_cast<int>(cities.size());
-        if (n < 4 || n > 48)
+        const int n_cap = (this->ls >= 2) ? 64 : 48;
+        const int kSpan = (this->ls >= 2) ? 16 : 12;
+        const int kMaxPasses = (this->ls >= 2) ? 5 : 3;
+        if (n < 4 || n > n_cap)
         {
             return;
         }
-        constexpr int kSpan = 12;
-        constexpr int kMaxPasses = 3;
 
         auto cost_of = [&](const std::vector<node_t>& r) {
             return get_route_distance(cvrp, r);
@@ -979,18 +981,29 @@ namespace Bucket_Partitioned_MDS
 
         if (this->ls >= 1)
         {
-            inter_route_relocate(cvrp, routes);
-            inter_route_exchange(cvrp, routes);
-            inter_route_cross(cvrp, routes);
-            // Re-polish routes that may have changed.
-            for (auto& r : routes)
+            // Outer rounds: inter-route suite can unlock further moves after
+            // a polish pass. ls=1 keeps a single round (dual-constraint safe);
+            // ls>=2 hunts gap with a few extra rounds under soft time budgets.
+            const int outer = (this->ls >= 2) ? 4 : 1;
+            for (int round = 0; round < outer; ++round)
             {
-                polish_route(cvrp, r);
-            }
-            min_cost = 0;
-            for (const auto& r : routes)
-            {
-                min_cost += get_route_distance(cvrp, r);
+                const double before = min_cost;
+                inter_route_relocate(cvrp, routes);
+                inter_route_exchange(cvrp, routes);
+                inter_route_cross(cvrp, routes);
+                for (auto& r : routes)
+                {
+                    polish_route(cvrp, r);
+                }
+                min_cost = 0;
+                for (const auto& r : routes)
+                {
+                    min_cost += get_route_distance(cvrp, r);
+                }
+                if (!(min_cost + 1e-9 < before))
+                {
+                    break;
+                }
             }
         }
 
@@ -1136,6 +1149,9 @@ namespace Bucket_Partitioned_MDS
 
         const int num_buckets = static_cast<int>(std::ceil(360.00 / alpha)); 
         std::vector <std::vector<node_t>> buckets(num_buckets);
+        // Per-bucket route lists so adjacent-bucket LS (ls=3) can mix boundaries.
+        std::vector<std::vector<std::vector<node_t>>> bucket_routes(
+            static_cast<size_t>(num_buckets));
         create_buckets(cvrp, buckets);
 
         int nonempty = 0;
@@ -1297,10 +1313,8 @@ namespace Bucket_Partitioned_MDS
             {
                 #pragma omp critical
                 {
-                    for (auto& route : low_cost_routes)
-                    {
-                        final_routes.push_back(std::move(route));
-                    }
+                    bucket_routes[static_cast<size_t>(bucket_id)] =
+                        std::move(low_cost_routes);
                     final_cost += low_cost;
                 }
             }
@@ -1323,6 +1337,100 @@ namespace Bucket_Partitioned_MDS
             }
         }
 
+        // Adjacent-bucket LS: polish routes across sector boundaries only.
+        // Gate: --ls=3 or BPMDS_GLOBAL_LS=1 (keeps ls≤2 dual-constraint wins intact).
+        const bool adjacent_ls =
+            (this->ls >= 3) || (env_int("BPMDS_GLOBAL_LS", 0) != 0);
+        if (adjacent_ls && this->ls >= 1)
+        {
+            auto polish_pair = [&](int b0, int b1) {
+                auto& left = bucket_routes[static_cast<size_t>(b0)];
+                auto& right = bucket_routes[static_cast<size_t>(b1)];
+                if (left.empty() && right.empty())
+                {
+                    return;
+                }
+                std::vector<std::vector<node_t>> uni;
+                uni.reserve(left.size() + right.size());
+                for (auto& r : left)
+                {
+                    if (!r.empty())
+                    {
+                        uni.push_back(std::move(r));
+                    }
+                }
+                for (auto& r : right)
+                {
+                    if (!r.empty())
+                    {
+                        uni.push_back(std::move(r));
+                    }
+                }
+                left.clear();
+                right.clear();
+                if (uni.size() < 2)
+                {
+                    if (!uni.empty())
+                    {
+                        left = std::move(uni);
+                    }
+                    return;
+                }
+                distance_t pair_cost = 0;
+                process_routes(cvrp, uni, pair_cost);
+                // Split back so the next staggered pass can rematch neighbors.
+                const size_t mid = (uni.size() + 1) / 2;
+                for (size_t i = 0; i < uni.size(); ++i)
+                {
+                    if (uni[i].empty())
+                    {
+                        continue;
+                    }
+                    if (i < mid)
+                    {
+                        left.push_back(std::move(uni[i]));
+                    }
+                    else
+                    {
+                        right.push_back(std::move(uni[i]));
+                    }
+                }
+            };
+
+            std::cerr << "[bpmds] adjacent-bucket LS pass1 (even pairs)\n"
+                      << std::flush;
+            for (int b = 0; b + 1 < num_buckets; b += 2)
+            {
+                polish_pair(b, b + 1);
+            }
+            std::cerr << "[bpmds] adjacent-bucket LS pass2 (odd pairs)\n"
+                      << std::flush;
+            for (int b = 1; b + 1 < num_buckets; b += 2)
+            {
+                polish_pair(b, b + 1);
+            }
+            // Wrap-around: last sector ↔ first (angular circle).
+            if (num_buckets >= 2)
+            {
+                polish_pair(num_buckets - 1, 0);
+            }
+        }
+
+        final_routes.clear();
+        final_cost = 0;
+        for (int b = 0; b < num_buckets; ++b)
+        {
+            for (auto& r : bucket_routes[static_cast<size_t>(b)])
+            {
+                if (r.empty())
+                {
+                    continue;
+                }
+                final_cost += get_route_distance(cvrp, r);
+                final_routes.push_back(std::move(r));
+            }
+        }
+
         auto end = std::chrono::high_resolution_clock::now();
         double maxMB_after_execution = get_peak_rss_mb();
         double execution_time = std::chrono::duration<double>(end - start).count();
@@ -1332,6 +1440,7 @@ namespace Bucket_Partitioned_MDS
                   << execution_time << "s"
                   << " cost=" << final_cost
                   << " routes=" << final_routes.size()
+                  << " adjacent_ls=" << (adjacent_ls ? 1 : 0)
                   << " mem_delta_mb=" << maxMB_difference
                   << "\n" << std::flush;
 

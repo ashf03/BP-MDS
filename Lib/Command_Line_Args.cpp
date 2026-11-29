@@ -15,7 +15,8 @@ std::string Command_Line_Args::get_usage()
           << "  --alpha   : Angle to partition the 2-D plane\n"
           << "  --rho     : Number of different DFS orderings for exploitation\n"
           << "  --topk    : DFS candidates to polish with 2-opt (default 2)\n"
-          << "  --ls      : Local search: 0=2-opt, 1=+Or-opt/relocate/exchange/cross, 2=+span-3-opt (default 0)\n"
+          << "  --ls      : Local search: 0=2-opt, 1=+Or-opt/relocate/exchange/cross, "
+             "2=+span-3-opt, 3=+adjacent-bucket LS (default 0)\n"
           << "  --input   : Input file path\n"
           << " --output   : Output file path\n\n"
 
@@ -194,9 +195,9 @@ void Command_Line_Args::set_ls(int argc, char** argv)
             }
             ls_passed = true;
             this->ls = std::stoi(arg.substr(5));
-            if (this->ls < 0 || this->ls > 2)
+            if (this->ls < 0 || this->ls > 3)
             {
-                HANDLE_ERROR("ls must be 0, 1, or 2", true);
+                HANDLE_ERROR("ls must be 0, 1, 2, or 3", true);
             }
         }
     }

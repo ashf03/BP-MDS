@@ -102,6 +102,46 @@ NOTES_QUAL = (
     f"hw=Modal-48c-256G timed=Solver::solve quality-first "
     f"soft_time≤{QUALITY_TIME_MULT}x_bpmds hunt=FILO2x-gap"
 )
+# R016: same-box FILO2x on Modal 48c/256G (paper protocol: x=10, 1e5 iters).
+RUN_ID_FILO2X = "R016"
+FILO2X_SHA = "83c7d23"
+FILO2X_SOLVERS = 10  # paper Table 21/22 @ x=10
+FILO2X_COREOPT = 100_000  # standard (not long)
+FILO2X_SEED = 0
+NOTES_FILO2X_MODAL = (
+    f"run={RUN_ID_FILO2X} filo2x@{FILO2X_SHA} "
+    f"hw=Modal-48c-256G timed=wall solvers={FILO2X_SOLVERS} "
+    f"coreopt={FILO2X_COREOPT} seed={FILO2X_SEED} same-box-vs-ours"
+)
+# R017: multi-seed FILO2x (paper-style 10-run mean) on remaining gap losers.
+RUN_ID_FILO2X_MS = "R017"
+FILO2X_N_SEEDS = 10  # seeds 0..9; mean cost/gap/time → fairer quality bar
+TIER_GAP_LOSERS = (
+    "Piemonte",
+    "Umbria",
+    "Liguria",
+    "Lazio",
+    "Emilia-Romagna",
+)
+NOTES_FILO2X_MS = (
+    f"run={RUN_ID_FILO2X_MS} filo2x@{FILO2X_SHA} "
+    f"hw=Modal-48c-256G timed=wall solvers={FILO2X_SOLVERS} "
+    f"coreopt={FILO2X_COREOPT} seeds=0..{FILO2X_N_SEEDS - 1}-mean "
+    f"same-box-vs-ours gap-losers"
+)
+# R018: close gap losers — soft time ≤ same-box filo2x_time; intensified ls=2.
+RUN_ID_CLOSE = "R018"
+NOTES_CLOSE = (
+    f"run={RUN_ID_CLOSE} bpmds@{UPSTREAM_SHA} ours@local-lsx2i cuopt@na "
+    f"hw=Modal-48c-256G timed=Solver::solve "
+    f"soft_time≤filo2x hunt=close-gap-losers lsx2i=outer4+span16"
+)
+# Closest three first (Emilia/Lazio need bigger jump). Wave order in r018.
+TIER_CLOSE = (
+    "Umbria",  # +0.20 · most filo2x time headroom
+    "Piemonte",  # +0.14
+    "Liguria",  # +0.21
+)
 # Near + mid FILO2x losers for quality-first sweet-spot search.
 TIER_QUAL = (
     "Toscana",
@@ -201,6 +241,35 @@ image = (
         f"cd /upstream && git checkout {UPSTREAM_SHA}",
     )
     .add_local_dir(str(REPO), remote_path="/repo", ignore=IGNORE)
+)
+
+# FILO2x same-box image (cmake + Release + VERBOSE). Binary at /opt/filo2x/build/filo2x.
+filo2x_image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .apt_install(
+        "g++",
+        "cmake",
+        "make",
+        "git",
+        "ca-certificates",
+        "libgomp1",
+    )
+    .run_commands(
+        "git clone --depth 1 https://github.com/acco93/filo2x.git /opt/filo2x",
+        f"cd /opt/filo2x && git rev-parse --short HEAD | tee /opt/filo2x/SHA.txt "
+        f"&& test \"$(cat /opt/filo2x/SHA.txt)\" = \"{FILO2X_SHA}\"",
+        # Drop -march=native: image build host ≠ 48c worker → SIGILL (rc=-4).
+        "sed -i 's/-march=native //g' /opt/filo2x/CMakeLists.txt",
+        "cmake -S /opt/filo2x -B /opt/filo2x/build "
+        "-DCMAKE_BUILD_TYPE=Release -DENABLE_VERBOSE=1",
+        "cmake --build /opt/filo2x/build -j$(nproc)",
+        "test -x /opt/filo2x/build/filo2x",
+    )
+    .add_local_dir(
+        str(REPO / "modal_exp"),
+        remote_path="/modal_exp",
+        ignore=["**/__pycache__", "**/*.log", "results/*.jsonl", "results/*.log"],
+    )
 )
 
 # GPU image for NVIDIA cuOpt (dense-matrix CVRP). Separate from CPU BP-MDS image.
@@ -379,7 +448,9 @@ def run_ours_one(
     os.environ["OMP_NUM_THREADS"] = str(int(CPU_CORES))
     binary = _build_ours()
     notes = (
-        NOTES_QUAL
+        NOTES_CLOSE
+        if run_id == RUN_ID_CLOSE
+        else NOTES_QUAL
         if run_id == RUN_ID_QUAL
         else NOTES_LSX
         if run_id == RUN_ID_LSX
@@ -420,6 +491,7 @@ def run_ours_one(
                 RUN_ID_GAP,
                 RUN_ID_GAP_B,
                 RUN_ID_GAP_C,
+                RUN_ID_CLOSE,
                 RUN_ID_LSX,
                 RUN_ID_QUAL,
             }
@@ -1101,6 +1173,182 @@ def run_ours_cuda_one(
     )
 
 
+@app.function(
+    image=filo2x_image,
+    cpu=CPU_CORES,
+    memory=CPU_MEM_MIB,
+    timeout=60 * 60 * 6,
+    volumes={"/data": vol},
+)
+def run_filo2x_one(
+    instance: str,
+    path: str,
+    bks: str,
+    solvers: int = FILO2X_SOLVERS,
+    coreopt: int = FILO2X_COREOPT,
+    seed: int = FILO2X_SEED,
+    run_id: str = RUN_ID_FILO2X,
+) -> dict:
+    """Same-box FILO2x (Modal 48c/256G). Wall time from solver .out file."""
+    rid = run_id or RUN_ID_FILO2X
+    notes_base = NOTES_FILO2X_MS if rid == RUN_ID_FILO2X_MS else NOTES_FILO2X_MODAL
+    notes = (
+        f"{notes_base} alpha=na rho=na "
+        f"solvers={int(solvers)} coreopt={int(coreopt)} seed={int(seed)}"
+    )
+    vrp = Path("/data/Inputs") / path
+    out_dir = Path(f"/data/Output/filo2x/{rid}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    row: dict = {
+        "ok": False,
+        "run_id": rid,
+        "solver": "filo2x",
+        "instance": instance,
+        "path": path,
+        "bks": bks,
+        "solvers": int(solvers),
+        "coreopt": int(coreopt),
+        "seed": int(seed),
+        "notes": notes,
+        "filo2x_sha": FILO2X_SHA,
+    }
+    jsonl_path = Path(f"/data/results/{rid}_filo2x.jsonl")
+    if not vrp.is_file():
+        row["error"] = f"missing {vrp}"
+        _append_jsonl(jsonl_path, row)
+        vol.commit()
+        return row
+
+    binary = Path("/opt/filo2x/build/filo2x")
+    if not binary.is_file():
+        row["error"] = f"missing binary {binary}"
+        _append_jsonl(jsonl_path, row)
+        vol.commit()
+        return row
+
+    # FILO2x writes <basename>_seed-<seed>.out with "cost\\ttime_s"
+    stem = Path(path).stem
+    cmd = [
+        str(binary),
+        str(vrp),
+        "--outpath",
+        str(out_dir) + "/",
+        "--solvers-num",
+        str(int(solvers)),
+        "--coreopt-iterations",
+        str(int(coreopt)),
+        "--seed",
+        str(int(seed)),
+    ]
+    t0 = time.time()
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=60 * 60 * 5,
+            cwd=str(out_dir),
+        )
+    except subprocess.TimeoutExpired as e:
+        row["error"] = f"timeout: {e}"
+        row["wall_s"] = time.time() - t0
+        _append_jsonl(jsonl_path, row)
+        vol.commit()
+        return row
+
+    row["wall_s"] = time.time() - t0
+    row["returncode"] = proc.returncode
+    row["stdout_tail"] = (proc.stdout or "")[-2000:]
+    row["stderr_tail"] = (proc.stderr or "")[-2000:]
+
+    out_file = out_dir / f"{stem}_seed-{int(seed)}.out"
+    cost = None
+    time_s = None
+    if out_file.is_file():
+        try:
+            line = out_file.read_text().strip().splitlines()[0]
+            parts = line.split()
+            cost = float(parts[0])
+            time_s = float(parts[1])
+        except Exception as e:
+            row["parse_error"] = str(e)
+    else:
+        # Fallback: scrape VERBOSE stdout
+        m_cost = re.search(r"obj\s*=\s*([0-9.eE+-]+)", proc.stdout or "")
+        m_time = re.search(
+            r"Run completed in\s+(\d+)\s+seconds", proc.stdout or ""
+        )
+        if m_cost:
+            cost = float(m_cost.group(1))
+        if m_time:
+            time_s = float(m_time.group(1))
+
+    row["cost"] = cost
+    row["filo2x_cost"] = cost
+    row["time_s"] = time_s
+    row["filo2x_time_s"] = time_s
+    row["output"] = str(out_file)
+    if cost is not None and bks:
+        try:
+            b = float(bks)
+            if b > 0:
+                gap = 100.0 * (cost - b) / b
+                row["gap_pct"] = gap
+                row["filo2x_gap_pct"] = gap
+        except (TypeError, ValueError):
+            pass
+    row["ok"] = proc.returncode == 0 and cost is not None and time_s is not None
+    _append_jsonl(jsonl_path, row)
+    vol.commit()
+    return row
+
+
+def _filo2x_mean_rows(seed_rows: list[dict]) -> list[dict]:
+    """Paper-style mean cost/gap/time per instance across ok seeds."""
+    by_inst: dict[str, list[dict]] = {}
+    for x in seed_rows:
+        if not x.get("ok") or not x.get("instance"):
+            continue
+        by_inst.setdefault(x["instance"], []).append(x)
+    means: list[dict] = []
+    for inst, xs in sorted(by_inst.items()):
+        costs = [float(x["filo2x_cost"]) for x in xs if x.get("filo2x_cost") is not None]
+        gaps = [float(x["filo2x_gap_pct"]) for x in xs if x.get("filo2x_gap_pct") is not None]
+        times = [float(x["filo2x_time_s"]) for x in xs if x.get("filo2x_time_s") is not None]
+        if not costs or not gaps or not times:
+            continue
+        n = len(xs)
+        sample = xs[0]
+        mean_cost = sum(costs) / len(costs)
+        mean_gap = sum(gaps) / len(gaps)
+        mean_time = sum(times) / len(times)
+        means.append(
+            {
+                "ok": True,
+                "run_id": RUN_ID_FILO2X_MS,
+                "solver": "filo2x",
+                "instance": inst,
+                "path": sample.get("path", ""),
+                "bks": sample.get("bks", ""),
+                "solvers": sample.get("solvers", FILO2X_SOLVERS),
+                "coreopt": sample.get("coreopt", FILO2X_COREOPT),
+                "seed": "mean",
+                "n_seeds": n,
+                "cost": mean_cost,
+                "filo2x_cost": mean_cost,
+                "gap_pct": mean_gap,
+                "filo2x_gap_pct": mean_gap,
+                "time_s": mean_time,
+                "filo2x_time_s": mean_time,
+                "filo2x_sha": FILO2X_SHA,
+                "notes": NOTES_FILO2X_MS,
+                "seed_gaps": gaps,
+                "seed_times": times,
+            }
+        )
+    return means
+
+
 def _phase_b_job_builder(
     by_name: dict[str, dict],
     instances: tuple[str, ...],
@@ -1395,6 +1643,7 @@ def _r013b_jobs(
     lss: tuple[int, ...] = (1, 2),
     rho_mults: tuple[float, ...] = (1.0, 1.5, 2.0),
     run_id: str = RUN_ID_GAP_B,
+    alpha_deltas: tuple[float, ...] = (0.0,),
 ) -> list[tuple]:
     """Dual-constraint grid: live α × ρ multiples × topk × ls."""
     knobs = _load_knobs()
@@ -1405,33 +1654,107 @@ def _r013b_jobs(
         k = knobs.get(inst)
         if not r or not k:
             continue
-        alpha = round(float(k["alpha"]), 4)
+        base_alpha = round(float(k["alpha"]), 4)
         base_rho = int(k["rho"])
-        for mult in rho_mults:
-            rho = int(round(base_rho * mult))
-            if rho <= 0:
+        for d_alpha in alpha_deltas:
+            alpha = round(base_alpha + float(d_alpha), 4)
+            if alpha <= 0:
                 continue
-            for topk in topks:
-                for ls in lss:
-                    key = (inst, alpha, rho, int(topk), int(ls))
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    tag = f"a{alpha:g}_r{rho}_k{int(topk)}_ls{int(ls)}"
-                    jobs.append(
-                        (
-                            r["instance"],
-                            r["path"],
-                            alpha,
-                            rho,
-                            r.get("bks", ""),
-                            run_id,
-                            tag,
-                            int(topk),
-                            int(ls),
+            for mult in rho_mults:
+                rho = int(round(base_rho * mult))
+                if rho <= 0:
+                    continue
+                for topk in topks:
+                    for ls in lss:
+                        key = (inst, alpha, rho, int(topk), int(ls))
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        tag = f"a{alpha:g}_r{rho}_k{int(topk)}_ls{int(ls)}"
+                        jobs.append(
+                            (
+                                r["instance"],
+                                r["path"],
+                                alpha,
+                                rho,
+                                r.get("bks", ""),
+                                run_id,
+                                tag,
+                                int(topk),
+                                int(ls),
+                            )
                         )
-                    )
     return jobs
+
+
+def _r018_summarize(
+    results: list[dict],
+    by_name: dict[str, dict],
+    targets: list[str],
+) -> tuple[dict[str, dict], dict[str, dict], list[dict]]:
+    """Best gap under filo2x_time soft cap; also gap≤filo2x clears."""
+    best_soft: dict[str, dict] = {}
+    best_clear: dict[str, dict] = {}
+    for x in results:
+        if not x.get("ok") or x.get("ours_cost") is None:
+            continue
+        inst = x["instance"]
+        row = by_name.get(inst) or {}
+        try:
+            gap = float(x["ours_gap_pct"])
+            time_s = float(x["ours_time_s"])
+            f2x = float(row["filo2x_gap_pct"])
+            f2x_t = float(row["filo2x_time_s"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        if time_s <= f2x_t + 1e-9:
+            cur = best_soft.get(inst)
+            if cur is None or float(x["ours_cost"]) < float(cur["ours_cost"]):
+                best_soft[inst] = x
+            if gap <= f2x + 1e-9:
+                cur = best_clear.get(inst)
+                if cur is None or time_s < float(cur["ours_time_s"]):
+                    best_clear[inst] = x
+
+    summary = []
+    for inst in targets:
+        row = by_name.get(inst) or {}
+        try:
+            sheet_gap = float(row["ours_gap_pct"]) if row.get("ours_gap_pct") else None
+            f2x = float(row["filo2x_gap_pct"]) if row.get("filo2x_gap_pct") else None
+            f2x_t = float(row["filo2x_time_s"]) if row.get("filo2x_time_s") else None
+        except (TypeError, ValueError):
+            sheet_gap = f2x = f2x_t = None
+        soft = best_soft.get(inst)
+        clear = best_clear.get(inst)
+
+        def pack(x: dict | None) -> dict | None:
+            if not x:
+                return None
+            g = float(x["ours_gap_pct"])
+            t = float(x["ours_time_s"])
+            return {
+                "gap": g,
+                "time_s": t,
+                "alpha": x.get("alpha"),
+                "rho": x.get("rho"),
+                "topk": x.get("topk"),
+                "ls": x.get("ls"),
+                "vs_sheet": (g - sheet_gap) if sheet_gap is not None else None,
+                "vs_filo2x": (g - f2x) if f2x is not None else None,
+            }
+
+        summary.append(
+            {
+                "instance": inst,
+                "sheet_gap_pct": sheet_gap,
+                "filo2x_gap_pct": f2x,
+                "filo2x_time_s": f2x_t,
+                "best_soft": pack(soft),
+                "clears_filo2x": pack(clear),
+            }
+        )
+    return best_soft, best_clear, summary
 
 
 def _r015_summarize(
@@ -1614,6 +1937,27 @@ def _r013b_summarize(
     return best, summary
 
 
+def _credit_guard_or_die() -> None:
+    """Refuse Modal work if out-of-pocket billed or credits below $20 floor."""
+    # Local import: keep Modal image import light; guard runs on the client.
+    import sys as _sys
+
+    _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import credit_guard  # noqa: E402
+
+    status = credit_guard.evaluate()
+    print({"credit_guard": status})
+    if status["ok"]:
+        return
+    stopped = credit_guard.stop_all_ephemeral()
+    print({"credit_guard_stopped": stopped})
+    raise SystemExit(
+        "CREDIT GUARD: refusing Modal run — "
+        + "; ".join(status.get("reasons") or ["below floor"])
+        + ". Set spend limit $0 at https://modal.com/settings/billing"
+    )
+
+
 @app.local_entrypoint()
 def main(
     cmd: str = "list-large",
@@ -1625,6 +1969,9 @@ def main(
     time_limit: float = CUOPT_TIME_LIMIT_S,
     max_n: int = CUOPT_MAX_N,
 ):
+    # Hard stop before card charges (skip for pure local list/help).
+    if cmd not in {"list-large"}:
+        _credit_guard_or_die()
     if cmd == "list-large":
         print(list_large_missing.remote())
         return
@@ -2477,6 +2824,444 @@ def main(
                 f.write(json.dumps(x, sort_keys=True) + "\n")
         print({"ok": ok, "failed": len(results) - ok, "local_jsonl": str(out)})
         return
+    if cmd in ("r016", "filo2x-i", "r016-resume"):
+        # Same-box FILO2x on all FILO2/I scoreboard rows.
+        all_rows = _scoreboard_rows_local()
+        targets = [
+            r
+            for r in all_rows
+            if r.get("source") == "FILO2" and (r.get("path") or "").startswith("FILO2/I/")
+        ]
+        out = REPO / "modal_exp" / "results" / f"{RUN_ID_FILO2X}_filo2x.jsonl"
+        prior_ok: dict[str, dict] = {}
+        if out.is_file():
+            for line in out.read_text().splitlines():
+                if not line.strip():
+                    continue
+                x = json.loads(line)
+                if x.get("ok") and x.get("instance"):
+                    prior_ok[x["instance"]] = x
+        todo = [r for r in targets if r["instance"] not in prior_ok]
+        if cmd == "r016-resume":
+            targets_run = todo
+        else:
+            targets_run = targets
+            prior_ok = {}
+        jobs = [
+            (
+                r["instance"],
+                r["path"],
+                r.get("bks", ""),
+                FILO2X_SOLVERS,
+                FILO2X_COREOPT,
+                FILO2X_SEED,
+            )
+            for r in targets_run
+        ]
+        print(
+            {
+                "cmd": cmd,
+                "r016_jobs": len(jobs),
+                "r016_prior_ok": len(prior_ok),
+                "instances": [j[0] for j in jobs],
+                "solvers": FILO2X_SOLVERS,
+                "coreopt": FILO2X_COREOPT,
+                "seed": FILO2X_SEED,
+                "filo2x_sha": FILO2X_SHA,
+            }
+        )
+        new_results = list(run_filo2x_one.starmap(jobs)) if jobs else []
+        for x in new_results:
+            if x.get("ok") and x.get("instance"):
+                prior_ok[x["instance"]] = x
+        # Keep failed new results too for debugging, but prefer ok map for compare.
+        results = list(prior_ok.values())
+        # Also include latest failures not in prior_ok
+        for x in new_results:
+            if not x.get("ok"):
+                results.append(x)
+        ok = sum(1 for x in results if x.get("ok"))
+        out.parent.mkdir(parents=True, exist_ok=True)
+        # Rewrite merged ok+latest fail snapshot
+        merged: dict[str, dict] = {}
+        if out.is_file() and cmd == "r016-resume":
+            for line in out.read_text().splitlines():
+                if line.strip():
+                    x = json.loads(line)
+                    if x.get("instance"):
+                        merged[x["instance"]] = x
+        for x in new_results:
+            if x.get("instance"):
+                # Prefer ok over prior fail
+                cur = merged.get(x["instance"])
+                if cur is None or (x.get("ok") and not cur.get("ok")) or x.get("ok"):
+                    merged[x["instance"]] = x
+        if cmd != "r016-resume":
+            merged = {x["instance"]: x for x in new_results if x.get("instance")}
+        with out.open("w") as f:
+            for x in merged.values():
+                f.write(json.dumps(x, sort_keys=True) + "\n")
+        results = list(merged.values())
+        ok = sum(1 for x in results if x.get("ok"))
+        # Compare vs ours on gap/time (same box for FILO2x now).
+        cmp_rows = []
+        for x in results:
+            inst = x.get("instance")
+            sb = next((r for r in all_rows if r["instance"] == inst), {})
+            try:
+                og = float(sb["ours_gap_pct"]) if sb.get("ours_gap_pct") else None
+                ot = float(sb["ours_time_s"]) if sb.get("ours_time_s") else None
+                fg = float(x["filo2x_gap_pct"]) if x.get("filo2x_gap_pct") is not None else None
+                ft = float(x["filo2x_time_s"]) if x.get("filo2x_time_s") is not None else None
+            except (TypeError, ValueError, KeyError):
+                og = ot = fg = ft = None
+            cmp_rows.append(
+                {
+                    "instance": inst,
+                    "ok": bool(x.get("ok")),
+                    "ours_gap": og,
+                    "filo2x_gap": fg,
+                    "gap_le": (og is not None and fg is not None and og <= fg + 1e-9),
+                    "ours_time": ot,
+                    "filo2x_time": ft,
+                    "time_le": (ot is not None and ft is not None and ot <= ft + 1e-9),
+                    "both": (
+                        og is not None
+                        and fg is not None
+                        and ot is not None
+                        and ft is not None
+                        and og <= fg + 1e-9
+                        and ot <= ft + 1e-9
+                    ),
+                }
+            )
+        print(
+            {
+                "ok": ok,
+                "failed": len(results) - ok,
+                "run_id": RUN_ID_FILO2X,
+                "local_jsonl": str(out),
+                "gap_le": sum(1 for c in cmp_rows if c.get("gap_le")),
+                "time_le": sum(1 for c in cmp_rows if c.get("time_le")),
+                "both": sum(1 for c in cmp_rows if c.get("both")),
+                "n": len(cmp_rows),
+                "compare": cmp_rows,
+            }
+        )
+        return
+    if cmd in ("r017", "r017-resume", "filo2x-ms"):
+        # Multi-seed FILO2x on R016 gap losers (paper-style 10-run mean).
+        all_rows = _scoreboard_rows_local()
+        by_name = {r["instance"]: r for r in all_rows}
+        targets = [by_name[n] for n in TIER_GAP_LOSERS if n in by_name]
+        out = REPO / "modal_exp" / "results" / f"{RUN_ID_FILO2X_MS}_filo2x.jsonl"
+        mean_out = (
+            REPO / "modal_exp" / "results" / f"{RUN_ID_FILO2X_MS}_filo2x_mean.jsonl"
+        )
+        # Bootstrap seed0 from R016 so we don't re-burn those 5 runs.
+        r016 = REPO / "modal_exp" / "results" / f"{RUN_ID_FILO2X}_filo2x.jsonl"
+        prior: dict[tuple[str, int], dict] = {}
+        if out.is_file():
+            for line in out.read_text().splitlines():
+                if not line.strip():
+                    continue
+                x = json.loads(line)
+                if x.get("ok") and x.get("instance") is not None and x.get("seed") is not None:
+                    try:
+                        prior[(x["instance"], int(x["seed"]))] = x
+                    except (TypeError, ValueError):
+                        pass
+        if r016.is_file():
+            for line in r016.read_text().splitlines():
+                if not line.strip():
+                    continue
+                x = json.loads(line)
+                inst = x.get("instance")
+                if not x.get("ok") or inst not in TIER_GAP_LOSERS:
+                    continue
+                try:
+                    seed = int(x.get("seed", FILO2X_SEED))
+                except (TypeError, ValueError):
+                    seed = FILO2X_SEED
+                key = (inst, seed)
+                if key not in prior:
+                    boot = dict(x)
+                    boot["run_id"] = RUN_ID_FILO2X_MS
+                    boot["notes"] = (
+                        f"{NOTES_FILO2X_MS} alpha=na rho=na "
+                        f"solvers={boot.get('solvers', FILO2X_SOLVERS)} "
+                        f"coreopt={boot.get('coreopt', FILO2X_COREOPT)} "
+                        f"seed={seed} bootstrapped-from={RUN_ID_FILO2X}"
+                    )
+                    prior[key] = boot
+        # Fresh r017: keep only bootstrapped seed0; re-run seeds 1..9.
+        if cmd == "r017":
+            prior = {k: v for k, v in prior.items() if k[1] == 0}
+        jobs: list[tuple] = []
+        for r in targets:
+            for seed in range(FILO2X_N_SEEDS):
+                if (r["instance"], seed) in prior:
+                    continue
+                jobs.append(
+                    (
+                        r["instance"],
+                        r["path"],
+                        r.get("bks", ""),
+                        FILO2X_SOLVERS,
+                        FILO2X_COREOPT,
+                        seed,
+                        RUN_ID_FILO2X_MS,
+                    )
+                )
+        print(
+            {
+                "cmd": cmd,
+                "r017_jobs": len(jobs),
+                "r017_prior_ok": len(prior),
+                "instances": [t["instance"] for t in targets],
+                "seeds": list(range(FILO2X_N_SEEDS)),
+                "solvers": FILO2X_SOLVERS,
+                "coreopt": FILO2X_COREOPT,
+                "filo2x_sha": FILO2X_SHA,
+                "run_id": RUN_ID_FILO2X_MS,
+            }
+        )
+        new_results = list(run_filo2x_one.starmap(jobs)) if jobs else []
+        for x in new_results:
+            if x.get("ok") and x.get("instance") is not None and x.get("seed") is not None:
+                try:
+                    prior[(x["instance"], int(x["seed"]))] = x
+                except (TypeError, ValueError):
+                    pass
+        seed_rows = list(prior.values())
+        # Persist all seed rows (bootstrap + new).
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with out.open("w") as f:
+            for x in sorted(
+                seed_rows,
+                key=lambda z: (z.get("instance") or "", int(z.get("seed") or 0)),
+            ):
+                f.write(json.dumps(x, sort_keys=True) + "\n")
+        means = _filo2x_mean_rows(seed_rows)
+        with mean_out.open("w") as f:
+            for x in means:
+                f.write(json.dumps(x, sort_keys=True) + "\n")
+        ok_seeds = sum(1 for x in seed_rows if x.get("ok"))
+        cmp_rows = []
+        for x in means:
+            inst = x.get("instance")
+            sb = by_name.get(inst, {})
+            try:
+                og = float(sb["ours_gap_pct"]) if sb.get("ours_gap_pct") else None
+                ot = float(sb["ours_time_s"]) if sb.get("ours_time_s") else None
+                fg = float(x["filo2x_gap_pct"]) if x.get("filo2x_gap_pct") is not None else None
+                ft = float(x["filo2x_time_s"]) if x.get("filo2x_time_s") is not None else None
+            except (TypeError, ValueError, KeyError):
+                og = ot = fg = ft = None
+            cmp_rows.append(
+                {
+                    "instance": inst,
+                    "n_seeds": x.get("n_seeds"),
+                    "ours_gap": og,
+                    "filo2x_gap_mean": fg,
+                    "gap_le": (og is not None and fg is not None and og <= fg + 1e-9),
+                    "ours_time": ot,
+                    "filo2x_time_mean": ft,
+                    "time_le": (ot is not None and ft is not None and ot <= ft + 1e-9),
+                    "both": (
+                        og is not None
+                        and fg is not None
+                        and ot is not None
+                        and ft is not None
+                        and og <= fg + 1e-9
+                        and ot <= ft + 1e-9
+                    ),
+                    "seed_gaps": x.get("seed_gaps"),
+                }
+            )
+        print(
+            {
+                "ok_seeds": ok_seeds,
+                "failed_new": sum(1 for x in new_results if not x.get("ok")),
+                "n_means": len(means),
+                "run_id": RUN_ID_FILO2X_MS,
+                "local_jsonl": str(out),
+                "mean_jsonl": str(mean_out),
+                "gap_le": sum(1 for c in cmp_rows if c.get("gap_le")),
+                "time_le": sum(1 for c in cmp_rows if c.get("time_le")),
+                "both": sum(1 for c in cmp_rows if c.get("both")),
+                "n": len(cmp_rows),
+                "compare": cmp_rows,
+            }
+        )
+        return
+    if cmd in ("r018", "r018-resume"):
+        # Close FILO2x gap losers under soft time ≤ same-box filo2x_time.
+        targets = list(TIER_CLOSE)
+        all_jobs = _r013b_jobs(
+            by_name,
+            tuple(targets),
+            topks=(6, 8, 12),
+            lss=(2,),
+            rho_mults=(2.0, 4.0, 6.0),
+            run_id=RUN_ID_CLOSE,
+            alpha_deltas=(-0.5, 0.0, 0.5),
+        )
+        out = REPO / "modal_exp" / "results" / f"{RUN_ID_CLOSE}_close.jsonl"
+        prior_by_key: dict[tuple, dict] = {}
+        if out.is_file():
+            for line in out.read_text().splitlines():
+                if not line.strip():
+                    continue
+                x = json.loads(line)
+                if not x.get("ok"):
+                    continue
+                try:
+                    key = (
+                        x["instance"],
+                        float(x["alpha"]),
+                        int(x["rho"]),
+                        int(x.get("topk") or 0),
+                        int(x.get("ls") or 0),
+                    )
+                except (TypeError, ValueError, KeyError):
+                    continue
+                prior_by_key[key] = x
+        jobs = []
+        for j in all_jobs:
+            key = (j[0], float(j[2]), int(j[3]), int(j[7]), int(j[8]))
+            if cmd == "r018-resume" and key in prior_by_key:
+                continue
+            if cmd == "r018" and key in prior_by_key:
+                continue  # also skip known ok on fresh if re-run
+            jobs.append(j)
+        if cmd == "r018":
+            prior_by_key = {}
+            jobs = list(all_jobs)
+        print(
+            {
+                "cmd": cmd,
+                "tier": "close",
+                "r018_jobs_total": len(all_jobs),
+                "r018_jobs_todo": len(jobs),
+                "r018_prior_ok": len(prior_by_key),
+                "instances": targets,
+                "topks": [6, 8, 12],
+                "ls": [2],
+                "rho_mults": [2.0, 4.0, 6.0],
+                "alpha_deltas": [-0.5, 0.0, 0.5],
+                "soft_cap": "filo2x_time_s",
+            }
+        )
+        # Chunked starmap — full map of ~80 can hang with 0 containers.
+        new_results: list[dict] = []
+        CHUNK = 6
+        for i in range(0, len(jobs), CHUNK):
+            chunk = jobs[i : i + CHUNK]
+            print(
+                {
+                    "chunk": i // CHUNK,
+                    "n": len(chunk),
+                    "jobs": [(j[0], j[2], j[3], j[7]) for j in chunk],
+                },
+                flush=True,
+            )
+            got = list(run_ours_one.starmap(chunk))
+            ok_c = sum(1 for x in got if x.get("ok"))
+            print(
+                {
+                    "chunk_done": i // CHUNK,
+                    "ok": ok_c,
+                    "fail": len(got) - ok_c,
+                },
+                flush=True,
+            )
+            new_results.extend(got)
+        for x in new_results:
+            if not x.get("ok"):
+                continue
+            try:
+                key = (
+                    x["instance"],
+                    float(x["alpha"]),
+                    int(x["rho"]),
+                    int(x.get("topk") or 0),
+                    int(x.get("ls") or 0),
+                )
+            except (TypeError, ValueError, KeyError):
+                continue
+            prior_by_key[key] = x
+        results = list(prior_by_key.values())
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with out.open("w") as f:
+            for x in results:
+                f.write(json.dumps(x, sort_keys=True) + "\n")
+        best_soft, best_clear, summary = _r018_summarize(
+            results, by_name, targets
+        )
+        best_path = (
+            REPO / "modal_exp" / "results" / f"{RUN_ID_CLOSE}_close_best.json"
+        )
+        best_path.write_text(
+            json.dumps(
+                {
+                    "soft_cap": "filo2x_time_s",
+                    "best_soft": best_soft,
+                    "best_clear": best_clear,
+                    "summary": summary,
+                },
+                indent=2,
+                default=str,
+            )
+        )
+        apply_rows = []
+        for inst, b in {**best_soft, **best_clear}.items():
+            row = by_name.get(inst) or {}
+            try:
+                if float(b["ours_gap_pct"]) >= float(row["ours_gap_pct"]) - 1e-9:
+                    continue
+                # Production promote: dual vs BP-MDS. Clears also listed for FILO2x.
+                dual_ok = (
+                    float(b["ours_time_s"]) <= float(row["bpmds_time_s"]) + 1e-9
+                    and float(b["ours_gap_pct"])
+                    <= float(row["bpmds_gap_pct"]) + 1e-9
+                )
+                apply_rows.append(
+                    {
+                        "instance": inst,
+                        "cost": b["ours_cost"],
+                        "time_s": b["ours_time_s"],
+                        "gap_pct": b["ours_gap_pct"],
+                        "alpha": b["alpha"],
+                        "rho": b["rho"],
+                        "topk": b.get("topk"),
+                        "ls": b.get("ls"),
+                        "clears_filo2x": inst in best_clear,
+                        "dual_bpmds": dual_ok,
+                    }
+                )
+            except (TypeError, ValueError, KeyError):
+                continue
+        apply_path = (
+            REPO / "modal_exp" / "results" / f"{RUN_ID_CLOSE}_close_apply.jsonl"
+        )
+        with apply_path.open("w") as f:
+            for r in apply_rows:
+                f.write(json.dumps(r, sort_keys=True) + "\n")
+        print(
+            {
+                "ok": sum(1 for x in results if x.get("ok")),
+                "failed": sum(1 for x in new_results if not x.get("ok")),
+                "run_id": RUN_ID_CLOSE,
+                "local_jsonl": str(out),
+                "best_json": str(best_path),
+                "apply_jsonl": str(apply_path),
+                "clears_filo2x": len(best_clear),
+                "sheet_improvers": len(apply_rows),
+                "summary": summary,
+            }
+        )
+        return
     raise SystemExit(
         "cmd: list-large | gpu-ready | cuopt-one | cuopt-fit | "
         "ours-gpu-one | ours-gpu-fit | ours-gpu-bks | "
@@ -2484,5 +3269,7 @@ def main(
         "ours-one | ours-large | topk-sweep | "
         "phase-b | phase-b-batch1 | phase-b-batch2 | phase-b2 | phase-b3 | "
         "phase-b4 | phase-b5 | r013a | r013a-resume | r013b | r013b-c | r013c | r014 | r015 | r015-resume | "
+        "r016 | r016-resume | filo2x-i | r017 | r017-resume | filo2x-ms | "
+        "r018 | r018-resume | "
         "harvest | bpmds-one | bpmds-large | harvest-bpmds"
     )

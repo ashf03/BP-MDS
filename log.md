@@ -36,6 +36,52 @@ run=R00X bpmds@<sha> ours@<sha> cuopt@<tag|na> hw=<spec> timed=<region>
 
 Newest first. Add a block per batch.
 
+### Adjacent-bucket LS (`--ls=3`) — CODE LANDED
+
+- **date:** 2026-11-27
+- **why:** R017 + history: CLI α/ρ/topk/ls ≤~0.02 pp; need cross-sector polish ([quality levers](c4e291c0-bbc4-4ed0-9128-ff081b0971b6))
+- **code:** `Solver.cpp` keeps per-bucket routes; after assembly, even/odd adjacent pairs + wrap-around run existing `process_routes` (relocate/exchange/cross/polish)
+- **gate:** `--ls=3` or env `BPMDS_GLOBAL_LS=1` (ls≤2 unchanged for dual wins)
+- **CLI:** `Command_Line_Args` accepts ls∈{0,1,2,3}
+- **next:** Modal smoke on 5 gap losers with sheet knobs × `ls=3` — promote only if ≥0.05 pp
+
+### R018 — close gap losers (CLI Wave A) — STOPPED
+
+- **date:** 2026-11-27
+- **targets:** Umbria · Piemonte · Liguria · soft ≤ `filo2x_time_s` · 81-job grid
+- **status:** user stopped mid-run (`ap-xDJqzM35gVr90TpVAO6aSt`); partial Umbria/Piemonte chunks only
+- **also:** local intensified `ls=2` (outer rounds + wider 3-opt) still in tree for Wave B builds
+
+### R017 — multi-seed FILO2x on 5 gap losers — COMPLETE
+
+- **date:** 2026-11-27
+- **targets:** Piemonte · Umbria · Liguria · Lazio · Emilia-Romagna
+- **protocol:** filo2x@`83c7d23` · x=10 · coreopt 1e5 · seeds **0..9** mean (seed0 bootstrapped from R016)
+- **result:** **50/50** ok · gap **identical** across all 10 seeds per instance (deterministic) · time means ≈ seed0
+- **ours vs mean:** still **0/5** gap on these · time≤ **4/5** (Emilia still slower)
+- **scoreboard:** those 5 `filo2x_*` → R017 mean (gap unchanged; times slightly smoothed)
+- **implication:** fairer multi-seed bar ≠ paper table; closing still needs ours quality jump (~0.14–0.59 pp)
+- **artifacts:** `modal_exp/results/R017_filo2x.jsonl` · `R017_filo2x_mean.jsonl`
+
+### R016 — same-box FILO2x on Modal 48c/256G — COMPLETE
+
+- **date:** 2026-11-26
+- **Modal:** `ap-Rnp8kDxAnwEkGlb6tvEK6C` (wave1) · `ap-aJ1vAZRiwGzHD9ZJxlwfFc` (resume) · **20/20** ok
+- **protocol:** filo2x@`83c7d23` · x=10 · coreopt 1e5 · seed **0** (single run, not paper’s 10-run avg)
+- **build:** dropped `-march=native` (wave1 SIGILL on 11)
+- **ours vs same-box FILO2x:** gap≤ **15/20** · time≤ **12/20** · both **8/20**
+- **gap losers (5):** Piemonte +0.14 · Umbria +0.20 · Liguria +0.21 · Lazio +0.35 · Emilia-Romagna +0.59
+- **caveat:** seed-0 gaps are often much worse than paper table averages — fair for **time**, quality bar is softer than R012 paper cols
+- **scoreboard:** all 20 `filo2x_*` overwritten with Modal same-box numbers
+- **credit:** billed still $0
+
+### Guard — Modal credit floor $20 — ACTIVE
+
+- **date:** 2026-11-26
+- **rule:** if remaining credits **<$20** (when stamped) or `billed_cost>0` → stop ephemeral + refuse runs
+- **code:** `modal_exp/credit_guard.py` · wired into `app.py` · `safe_modal.sh`
+- **now:** billed **$0** · user will say when credits get low
+
 ### R015 — quality-first soft time (1.5× bpmds) — COMPLETE
 
 - **date:** 2026-11-26
@@ -45,6 +91,7 @@ Newest first. Add a block per batch.
 - **soft-only (not sheet):** Basilicata best soft 0.828 @1.49× · Campania soft 1.463 @1.48× · Abruzzo soft 1.220 @1.50× — still ≫ FILO2x
 - **closest after:** Toscana still **+0.036** pp vs FILO2x
 - **read:** 1.5× time still only moves ~0.002–0.01 pp — not enough for FILO2x
+- **sheet:** scoreboard.tsv pasted (R013–R015 dual-wins live)
 - **artifacts:** `R015_qual.jsonl` · `_best.json` · `_apply.jsonl`
 
 ### R014 — stronger/cheaper LS (exchange + cross + cheap span-3opt) — COMPLETE

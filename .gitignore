@@ -73,3 +73,6 @@ Inputs/FILO2/
 # Modal experiment artifacts
 modal_exp/results/*.log
 modal_exp/__pycache__/
+
+# Local FILO2x clone (built on Modal from upstream)
+.filo2x-src/
